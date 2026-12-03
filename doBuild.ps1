@@ -95,6 +95,7 @@ function DoBuild
                 'Azure.Core'
                 'Azure.Identity'
                 'Microsoft.Bcl.AsyncInterfaces'
+                'Microsoft.Data.Sqlite'
                 'Microsoft.Extensions.Caching.Abstractions'
                 'Microsoft.Extensions.Caching.Memory'
                 'Microsoft.Extensions.Configuration.Abstractions'
@@ -122,6 +123,9 @@ function DoBuild
                 'NuGet.Protocol'
                 'NuGet.Versioning'
                 'OrasProject.Oras'
+                'SQLitePCLRaw.batteries_v2'
+                'SQLitePCLRaw.core'
+                'SQLitePCLRaw.provider.e_sqlite3'
                 'System.ClientModel'
                 'System.Memory.Data'
                 'System.Security.Cryptography.Pkcs'
@@ -172,6 +176,24 @@ function DoBuild
                 }
 
                 Copy-Item -Path $filePath -Dest $depsOutputBinPath -Verbose -Force
+            }
+
+            # Copy the native SQLite library used by the PowerShell Gallery dependency cache, for each platform PowerShell supports.
+            # DependencyCacheStore loads it from dependencies/runtimes/<rid>/native.
+            $sqliteRuntimeIds = @('win-x64', 'win-x86', 'win-arm64', 'linux-x64', 'linux-arm', 'linux-arm64', 'linux-musl-x64', 'linux-musl-arm64', 'osx-x64', 'osx-arm64')
+            foreach ($rid in $sqliteRuntimeIds)
+            {
+                $nativeSrcPath = Join-Path -Path $BuildSrcPath -ChildPath "runtimes/$rid/native"
+                if (! (Test-Path -Path $nativeSrcPath))
+                {
+                    Write-Error "Expected native SQLite folder $nativeSrcPath is missing from build output."
+                    $BuildSuccess = $false
+                    continue
+                }
+
+                $nativeOutPath = Join-Path -Path $depsOutputBinPath -ChildPath "runtimes/$rid/native"
+                $null = New-Item -ItemType Directory -Path $nativeOutPath -Force
+                Copy-Item -Path "$nativeSrcPath/*" -Dest $nativeOutPath -Verbose -Force
             }
 
             if (! $buildSuccess)

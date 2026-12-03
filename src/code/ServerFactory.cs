@@ -39,7 +39,9 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
             switch (repoApiVersion)
             {
                 case PSRepositoryInfo.APIVersion.V2:
-                    currentServer = new V2ServerAPICalls(repository, cmdletPassedIn, networkCredential, userAgentString);
+                    currentServer = DependencyCacheStore.IsEnabled && DependencyCacheStore.IsPSGallery(repository)
+                        ? new CachedV2ServerAPICalls(repository, cmdletPassedIn, networkCredential, userAgentString)
+                        : new V2ServerAPICalls(repository, cmdletPassedIn, networkCredential, userAgentString);
                     break;
 
                 case PSRepositoryInfo.APIVersion.V3:
