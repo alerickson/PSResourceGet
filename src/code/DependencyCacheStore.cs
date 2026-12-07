@@ -40,7 +40,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
         private static readonly object s_lock = new object();
         private static DependencyCacheQuery s_query;
         private static DateTime s_nextCheckUtc = DateTime.MinValue;
-        private static bool s_nativeResolverRegistered;
+        private static bool s_sqliteInitialized;
 
         internal static bool IsEnabled
         {
@@ -81,7 +81,8 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
                 s_nextCheckUtc = DateTime.UtcNow + s_refreshInterval;
                 try
                 {
-                    RegisterNativeResolver();
+                    // Checked before any download, so machines without SQLite never fetch the cache.
+                    InitializeSqlite();
                     string databasePath = Refresh(writeDebug);
                     s_query = databasePath == null ? null : new DependencyCacheQuery(databasePath);
                 }
@@ -273,63 +274,59 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
         }
 
         /// <summary>
-        /// SQLitePCLRaw loads its native library by name, which cannot find the per-platform copies shipped under
-        /// dependencies/runtimes because the module's dependencies load into a private AssemblyLoadContext.
+        /// Points Microsoft.Data.Sqlite at the operating system's SQLite library instead of a bundled copy, and loads it
+        /// to confirm it exists. Throws when no usable library is present, which disables the cache.
         /// </summary>
-        private static void RegisterNativeResolver()
+        private static void InitializeSqlite()
         {
-            if (s_nativeResolverRegistered)
+            if (s_sqliteInitialized)
             {
                 return;
             }
 
-            s_nativeResolverRegistered = true;
+            // winsqlite3 uses stdcall on 32-bit Windows, but the provider calls it with cdecl; the conventions only
+            // coincide on 64-bit Windows.
+            if (OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X86)
+            {
+                throw new PlatformNotSupportedException("The dependency cache is not supported in 32-bit PowerShell on Windows.");
+            }
+
             try
             {
-                NativeLibrary.SetDllImportResolver(typeof(SQLitePCL.SQLite3Provider_e_sqlite3).Assembly, ResolveNativeLibrary);
+                NativeLibrary.SetDllImportResolver(typeof(SQLitePCL.SQLite3Provider_sqlite3).Assembly, ResolveSystemSqlite);
             }
             catch (InvalidOperationException)
             {
                 // A resolver is already registered for the provider assembly.
             }
+
+            SQLitePCL.raw.SetProvider(new SQLitePCL.SQLite3Provider_sqlite3());
+            SQLitePCL.raw.sqlite3_libversion_number();
+            s_sqliteInitialized = true;
         }
 
-        private static IntPtr ResolveNativeLibrary(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
+        private static IntPtr ResolveSystemSqlite(string libraryName, Assembly assembly, DllImportSearchPath? searchPath)
         {
-            if (!libraryName.Equals("e_sqlite3", StringComparison.Ordinal))
+            if (!libraryName.Equals("sqlite3", StringComparison.Ordinal))
             {
                 return IntPtr.Zero;
             }
 
-            string fileName;
-            string platform;
-            if (OperatingSystem.IsWindows())
-            {
-                fileName = "e_sqlite3.dll";
-                platform = "win";
-            }
-            else if (OperatingSystem.IsMacOS())
-            {
-                fileName = "libe_sqlite3.dylib";
-                platform = "osx";
-            }
-            else
-            {
-                fileName = "libe_sqlite3.so";
-                platform = RuntimeInformation.RuntimeIdentifier.Contains("musl", StringComparison.OrdinalIgnoreCase) ? "linux-musl" : "linux";
-            }
+            string[] candidates = OperatingSystem.IsWindows()
+                ? new[] { Path.Combine(Environment.SystemDirectory, "winsqlite3.dll") }
+                : OperatingSystem.IsMacOS()
+                    ? new[] { "/usr/lib/libsqlite3.dylib", "libsqlite3.dylib" }
+                    : new[] { "libsqlite3.so.0", "libsqlite3.so" };
 
-            string runtimesPath = Path.Combine(Path.GetDirectoryName(typeof(DependencyCacheStore).Assembly.Location), "dependencies", "runtimes");
-            string architecture = RuntimeInformation.ProcessArchitecture.ToString().ToLowerInvariant();
-            foreach (string rid in new[] { RuntimeInformation.RuntimeIdentifier, platform + "-" + architecture })
+            foreach (string candidate in candidates)
             {
-                string candidate = Path.Combine(runtimesPath, rid, "native", fileName);
-                if (File.Exists(candidate))
+                if (NativeLibrary.TryLoad(candidate, out IntPtr handle))
                 {
-                    return NativeLibrary.Load(candidate);
+                    return handle;
                 }
             }
 
+            // Falls back to the default search, which throws DllNotFoundException when SQLite is not installed.
             return IntPtr.Zero;
         }
 
