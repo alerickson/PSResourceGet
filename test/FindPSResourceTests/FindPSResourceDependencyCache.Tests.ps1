@@ -20,10 +20,14 @@ Describe 'Test Find-PSResource with the PowerShell Gallery dependency cache' -ta
         $modulePath = $module.Path
 
         function New-TestCacheDirectory {
-            param([switch] $Corrupt)
+            param([switch] $Corrupt, [switch] $Empty, [datetime] $CheckedUtc = [datetime]::UtcNow, [Nullable[datetime]] $AttemptUtc)
 
             $directory = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
             $null = New-Item -ItemType Directory -Path $directory
+            if ($Empty) {
+                return $directory
+            }
+
             $databasePath = Join-Path $directory 'psgallery-cache-fixture.sqlite'
             if ($Corrupt) {
                 Set-Content -Path $databasePath -Value 'not a SQLite database'
@@ -33,8 +37,11 @@ Describe 'Test Find-PSResource with the PowerShell Gallery dependency cache' -ta
             }
 
             # A fresh state file makes PSResourceGet use the local database without checking the published manifest.
-            @{ version = 'fixture'; checkedUtc = [datetime]::UtcNow.ToString('o') } | ConvertTo-Json |
-                Set-Content -Path (Join-Path $directory 'state.json')
+            $state = @{ version = 'fixture'; checkedUtc = $CheckedUtc.ToString('o') }
+            if ($AttemptUtc) {
+                $state.attemptUtc = ([datetime] $AttemptUtc).ToString('o')
+            }
+            $state | ConvertTo-Json | Set-Content -Path (Join-Path $directory 'state.json')
 
             $directory
         }
@@ -59,6 +66,8 @@ Import-Module '$modulePath' -Force
     Results = @(`$output | Where-Object { `$_ -is [Microsoft.PowerShell.PSResourceGet.UtilClasses.PSResourceInfo] } |
         ForEach-Object { [pscustomobject]@{ Name = `$_.Name; Version = `$_.Version.ToString(); Prerelease = `$_.Prerelease; Description = `$_.Description; Repository = `$_.Repository } })
     CacheHits = @(`$output | Where-Object { `$_ -is [System.Management.Automation.DebugRecord] -and `$_.Message -like 'Found * in the PowerShell Gallery dependency cache.' } |
+        ForEach-Object { `$_.Message })
+    CacheMessages = @(`$output | Where-Object { `$_ -is [System.Management.Automation.DebugRecord] -and `$_.Message -like '*PowerShell Gallery dependency cache*' } |
         ForEach-Object { `$_.Message })
 } | ConvertTo-Json -Depth 4
 "@
@@ -127,5 +136,31 @@ Import-Module '$modulePath' -Force
         $res = Invoke-FindWithCache -CacheDirectory (New-TestCacheDirectory -Corrupt) -Command "Find-PSResource -Name PowerShellGet -Version 2.2.6 -Repository $PSGalleryName"
         $res.Results[0].Version | Should -Be '2.2.6'
         $res.CacheHits | Should -BeNullOrEmpty
+    }
+
+    It "does not check an unreachable manifest again in the next process" {
+        $directory = New-TestCacheDirectory -Empty
+        $first = Invoke-FindWithCache -CacheDirectory $directory -Command "Find-PSResource -Name Az.Accounts -Repository $PSGalleryName"
+        $first.Results[0].Name | Should -Be 'Az.Accounts'
+        $first.CacheMessages -join "`n" | Should -Match 'is unavailable'
+
+        $second = Invoke-FindWithCache -CacheDirectory $directory -Command "Find-PSResource -Name Az.Accounts -Repository $PSGalleryName"
+        $second.Results[0].Name | Should -Be 'Az.Accounts'
+        $second.CacheMessages -join "`n" | Should -Match 'recent check .* did not complete; not checking again'
+        $second.CacheMessages -join "`n" | Should -Not -Match 'is unavailable'
+    }
+
+    It "uses the existing cache without checking when a recent check did not complete" {
+        $directory = New-TestCacheDirectory -CheckedUtc ([datetime]::UtcNow.AddHours(-2)) -AttemptUtc ([datetime]::UtcNow.AddMinutes(-5))
+        $res = Invoke-FindWithCache -CacheDirectory $directory -Command "Find-PSResource -Name Az.Accounts -Repository $PSGalleryName"
+        $res.CacheHits | Should -Contain "Found 'Az.Accounts' version '5.5.5' in the PowerShell Gallery dependency cache."
+        $res.CacheMessages -join "`n" | Should -Match "did not complete; using version 'fixture'"
+    }
+
+    It "checks the manifest again once the last check is older than an hour" {
+        $directory = New-TestCacheDirectory -CheckedUtc ([datetime]::UtcNow.AddHours(-2)) -AttemptUtc ([datetime]::UtcNow.AddHours(-2))
+        $res = Invoke-FindWithCache -CacheDirectory $directory -Command "Find-PSResource -Name Az.Accounts -Repository $PSGalleryName"
+        $res.CacheMessages -join "`n" | Should -Match 'Could not check for a newer PowerShell Gallery dependency cache'
+        $res.CacheHits | Should -Contain "Found 'Az.Accounts' version '5.5.5' in the PowerShell Gallery dependency cache."
     }
 }

@@ -11,6 +11,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
@@ -35,6 +36,9 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
 
         // When the manifest cannot be reached, a previously downloaded cache is used for at most this long.
         private static readonly TimeSpan s_maxStaleness = TimeSpan.FromDays(7);
+
+        // The manifest is a few hundred bytes; a slow response means the endpoint is unreachable or blocked.
+        private static readonly TimeSpan s_manifestTimeout = TimeSpan.FromSeconds(5);
 
         private static readonly HttpClient s_httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
         private static readonly object s_lock = new object();
@@ -101,18 +105,35 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
             string directory = GetCacheDirectory();
             Directory.CreateDirectory(directory);
             string statePath = Path.Combine(directory, StateFileName);
-            CacheState state = CacheState.TryRead(statePath);
-            string currentPath = state == null ? null : Path.Combine(directory, state.DatabaseFile);
+            CacheState state = CacheState.TryRead(statePath) ?? new CacheState(null, DateTime.MinValue, DateTime.MinValue);
+            string currentPath = state.DatabaseFile == null ? null : Path.Combine(directory, state.DatabaseFile);
+            DateTime now = DateTime.UtcNow;
 
             // The database may have been downloaded by a PowerShellGet version that supports a different schema.
             bool haveCurrent = currentPath != null && File.Exists(currentPath)
                 && DependencyCacheQuery.GetSchemaVersion(currentPath) == DependencyCacheQuery.SupportedSchemaVersion;
 
-            if (haveCurrent && DateTime.UtcNow - state.CheckedUtc < s_refreshInterval)
+            if (haveCurrent && now - state.CheckedUtc < s_refreshInterval)
             {
                 writeDebug($"Using PowerShell Gallery dependency cache version '{state.Version}'.");
                 return currentPath;
             }
+
+            // A check started by any process within the interval either failed or is still running.
+            if (state.AttemptUtc <= now && now - state.AttemptUtc < s_refreshInterval)
+            {
+                if (haveCurrent && now - state.CheckedUtc < s_maxStaleness)
+                {
+                    writeDebug($"A recent check for a newer PowerShell Gallery dependency cache did not complete; using version '{state.Version}'.");
+                    return currentPath;
+                }
+
+                writeDebug($"A recent check for the PowerShell Gallery dependency cache did not complete; not checking again until {state.AttemptUtc + s_refreshInterval:u}.");
+                return null;
+            }
+
+            // Recorded before any network access, so other processes skip a check that fails or hangs.
+            new CacheState(state.Version, state.CheckedUtc, now).TryWrite(statePath);
 
             Manifest manifest;
             try
@@ -121,7 +142,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
             }
             catch (Exception e) when (e is HttpRequestException || e is TaskCanceledException || e is JsonException || e is InvalidDataException)
             {
-                if (haveCurrent && DateTime.UtcNow - state.CheckedUtc < s_maxStaleness)
+                if (haveCurrent && now - state.CheckedUtc < s_maxStaleness)
                 {
                     writeDebug($"Could not check for a newer PowerShell Gallery dependency cache ({e.Message}); using version '{state.Version}'.");
                     return currentPath;
@@ -144,7 +165,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
                 DownloadDatabase(manifest, databasePath);
             }
 
-            new CacheState(manifest.Version, databaseFile, DateTime.UtcNow).TryWrite(statePath);
+            new CacheState(manifest.Version, DateTime.UtcNow, now).TryWrite(statePath);
             DeleteOtherDatabases(directory, databaseFile);
             writeDebug($"Using PowerShell Gallery dependency cache version '{manifest.Version}'.");
             return databasePath;
@@ -350,7 +371,8 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
 
             public static Manifest Download(Uri manifestUrl)
             {
-                string json = s_httpClient.GetStringAsync(manifestUrl).GetAwaiter().GetResult();
+                using var timeout = new CancellationTokenSource(s_manifestTimeout);
+                string json = s_httpClient.GetStringAsync(manifestUrl, timeout.Token).GetAwaiter().GetResult();
                 using JsonDocument document = JsonDocument.Parse(json);
                 JsonElement root = document.RootElement;
 
@@ -377,18 +399,24 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
 
         private sealed class CacheState
         {
-            public CacheState(string version, string databaseFile, DateTime checkedUtc)
+            public CacheState(string version, DateTime checkedUtc, DateTime attemptUtc)
             {
                 Version = version;
-                DatabaseFile = databaseFile;
+                DatabaseFile = version == null ? null : GetDatabaseFileName(version);
                 CheckedUtc = checkedUtc;
+                AttemptUtc = attemptUtc;
             }
 
+            /// <summary>The cache version downloaded by the last successful check, or null before the first one.</summary>
             public string Version { get; }
 
             public string DatabaseFile { get; }
 
+            /// <summary>When the manifest was last read successfully.</summary>
             public DateTime CheckedUtc { get; }
+
+            /// <summary>When any process last started a manifest check, successful or not.</summary>
+            public DateTime AttemptUtc { get; }
 
             public static CacheState TryRead(string path)
             {
@@ -401,8 +429,8 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
 
                     using JsonDocument document = JsonDocument.Parse(File.ReadAllText(path));
                     JsonElement root = document.RootElement;
-                    string version = root.GetProperty("version").GetString();
-                    return new CacheState(version, GetDatabaseFileName(version), root.GetProperty("checkedUtc").GetDateTime().ToUniversalTime());
+                    string version = root.TryGetProperty("version", out JsonElement value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+                    return new CacheState(version, GetTime(root, "checkedUtc"), GetTime(root, "attemptUtc"));
                 }
                 catch (Exception e) when (e is IOException || e is UnauthorizedAccessException || e is JsonException || e is InvalidOperationException || e is KeyNotFoundException || e is FormatException || e is InvalidDataException)
                 {
@@ -415,7 +443,7 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
                 string tempPath = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
                 {
-                    File.WriteAllText(tempPath, JsonSerializer.Serialize(new { version = Version, checkedUtc = CheckedUtc }));
+                    File.WriteAllText(tempPath, JsonSerializer.Serialize(new { version = Version, checkedUtc = CheckedUtc, attemptUtc = AttemptUtc }));
                     File.Move(tempPath, path, overwrite: true);
                 }
                 catch (Exception e) when (e is IOException || e is UnauthorizedAccessException)
@@ -423,6 +451,11 @@ namespace Microsoft.PowerShell.PSResourceGet.Cmdlets
                     TryDelete(tempPath);
                 }
             }
+
+            private static DateTime GetTime(JsonElement root, string name)
+                => root.TryGetProperty(name, out JsonElement value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetDateTime().ToUniversalTime()
+                    : DateTime.MinValue;
         }
     }
 }
